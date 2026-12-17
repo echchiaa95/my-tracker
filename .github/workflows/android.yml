@@ -1,0 +1,276 @@
+name: Android APK
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      release:
+        description: 'Also build a signed release APK/AAB (needs the 4 keystore secrets)'
+        type: boolean
+        default: false
+      make_keystore:
+        description: 'Only create a release keystore and upload it as an artifact'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: '22'
+  JAVA_VERSION: '21'
+  COMPILE_SDK: '36'
+  BUILD_TOOLS: '35.0.0'
+
+jobs:
+  debug:
+    name: Debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+
+      - name: Check the project layout
+        run: |
+          set -euo pipefail
+          missing=0
+          for f in package.json android/gradlew android/app/build.gradle; do
+            if [ ! -e "$f" ]; then
+              echo "::error file=$f::$f is missing."
+              missing=1
+            fi
+          done
+          if [ ! -e capacitor.config.json ] && [ ! -e capacitor.config.ts ]; then
+            echo "::error::capacitor.config.json (or capacitor.config.ts) is missing at the repository root."
+            missing=1
+          fi
+          exit "$missing"
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Set up JDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Set up the Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install the SDK packages
+        run: |
+          set -euo pipefail
+          sdkmanager --install "platform-tools" "platforms;android-${COMPILE_SDK}" "build-tools;${BUILD_TOOLS}"
+          sdkmanager --list_installed
+
+      - name: Install the web dependencies
+        run: |
+          set -euo pipefail
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Build the web app
+        run: npm run build
+
+      - name: Copy the web build into the Android project
+        run: |
+          set -euo pipefail
+          if [ -x node_modules/.bin/cap ]; then
+            node_modules/.bin/cap --version
+          else
+            CORE=$(node -p "const p=require('./package.json');(p.dependencies&&p.dependencies['@capacitor/core'])||(p.devDependencies&&p.devDependencies['@capacitor/core'])||''")
+            MAJOR=$(printf '%s' "$CORE" | tr -cd '0-9.' | cut -d. -f1)
+            [ -n "$MAJOR" ] || MAJOR=8
+            npm install --no-save --no-audit --no-fund "@capacitor/cli@$MAJOR"
+          fi
+          npx cap sync android
+
+      - name: Build the debug APK
+        run: |
+          set -euo pipefail
+          chmod +x android/gradlew
+          cd android
+          ./gradlew --no-daemon --stacktrace assembleDebug
+
+      - name: Show the APK
+        run: ls -l android/app/build/outputs/apk/debug/
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: my-tracker-debug-apk
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Signed release APK + AAB
+    if: ${{ inputs.release == true || startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+      KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+      KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+      KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+
+      - name: Check the signing secrets
+        run: |
+          set -euo pipefail
+          for v in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [ -z "${!v:-}" ]; then
+              echo "::error::Repository secret $v is missing or empty."
+              exit 1
+            fi
+          done
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Set up JDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Set up the Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install the SDK packages
+        run: |
+          set -euo pipefail
+          sdkmanager --install "platform-tools" "platforms;android-${COMPILE_SDK}" "build-tools;${BUILD_TOOLS}"
+
+      - name: Install the web dependencies
+        run: |
+          set -euo pipefail
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Build the web app
+        run: npm run build
+
+      - name: Copy the web build into the Android project
+        run: |
+          set -euo pipefail
+          if [ -x node_modules/.bin/cap ]; then
+            node_modules/.bin/cap --version
+          else
+            CORE=$(node -p "const p=require('./package.json');(p.dependencies&&p.dependencies['@capacitor/core'])||(p.devDependencies&&p.devDependencies['@capacitor/core'])||''")
+            MAJOR=$(printf '%s' "$CORE" | tr -cd '0-9.' | cut -d. -f1)
+            [ -n "$MAJOR" ] || MAJOR=8
+            npm install --no-save --no-audit --no-fund "@capacitor/cli@$MAJOR"
+          fi
+          npx cap sync android
+
+      - name: Build the unsigned release APK and AAB
+        run: |
+          set -euo pipefail
+          chmod +x android/gradlew
+          cd android
+          ./gradlew --no-daemon --stacktrace assembleRelease bundleRelease
+
+      - name: Sign the APK with your keystore
+        run: |
+          set -euo pipefail
+          BT="$ANDROID_HOME/build-tools/${BUILD_TOOLS}"
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          APK=$(ls android/app/build/outputs/apk/release/*.apk | head -1)
+          "$BT/zipalign" -p -f 4 "$APK" "$RUNNER_TEMP/app-release-aligned.apk"
+          "$BT/apksigner" sign \
+            --ks "$RUNNER_TEMP/release.keystore" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:KEYSTORE_PASSWORD \
+            --key-pass env:KEY_PASSWORD \
+            --out "$RUNNER_TEMP/my-tracker-release.apk" \
+            "$RUNNER_TEMP/app-release-aligned.apk"
+          "$BT/apksigner" verify --print-certs "$RUNNER_TEMP/my-tracker-release.apk"
+
+      - name: Sign the AAB with your keystore
+        run: |
+          set -euo pipefail
+          AAB=$(ls android/app/build/outputs/bundle/release/*.aab | head -1)
+          jarsigner \
+            -keystore "$RUNNER_TEMP/release.keystore" \
+            -storepass:env KEYSTORE_PASSWORD \
+            -keypass:env KEY_PASSWORD \
+            -sigalg SHA256withRSA \
+            -digestalg SHA-256 \
+            "$AAB" "$KEY_ALIAS"
+          jarsigner -verify "$AAB"
+
+      - name: Upload the signed files
+        uses: actions/upload-artifact@v7
+        with:
+          name: my-tracker-release
+          path: |
+            ${{ runner.temp }}/my-tracker-release.apk
+            android/app/build/outputs/bundle/release/*.aab
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Remove the keystore from the runner
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.keystore"
+
+  make-keystore:
+    name: Create a release keystore (one-off)
+    if: ${{ inputs.make_keystore == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Set up JDK (provides keytool)
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Generate the keystore
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          PW=$(openssl rand -base64 24 | tr -cd 'A-Za-z0-9')
+          PW=${PW:0:24}
+          ALIAS=my-tracker
+          keytool -genkeypair \
+            -keystore out/my-tracker-release.jks \
+            -alias "$ALIAS" \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass "$PW" -keypass "$PW" \
+            -dname "CN=My Tracker, OU=Mobile, O=My Tracker, L=Guelmim, C=MA"
+          {
+            echo "KEY_ALIAS=$ALIAS"
+            echo "KEYSTORE_PASSWORD=$PW"
+            echo "KEY_PASSWORD=$PW"
+          } > out/PASSWORDS.txt
+          base64 -w0 out/my-tracker-release.jks > out/KEYSTORE_BASE64.txt
+          echo "keystore created"
+
+      - name: Upload the keystore and its passwords
+        uses: actions/upload-artifact@v7
+        with:
+          name: my-tracker-keystore
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
